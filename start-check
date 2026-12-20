@@ -1,0 +1,368 @@
+#!/usr/bin/env python3
+"""start-check [folder | repo name] [--accept-audit]
+One pass/fail list for a project: tests, lint, audit, git, branches, production, secrets, README, links.
+It only looks; it never changes the project. Exit code 1 if anything failed."""
+import concurrent.futures as cf, html, json, os, re, shutil, subprocess, sys, time, urllib.error, urllib.parse, urllib.request
+from datetime import datetime
+from pathlib import Path
+
+OK, BAD, LOOK, SKIP = "✓", "✗", "!", "-"
+HOME = Path.home()
+CACHE = Path(os.environ.get("XDG_CACHE_HOME", HOME / ".cache")) / "start-check"
+LIMIT = 100  # seconds for any one check
+APP = [".", ":!docs", ":!*.md", ":!tests", ":!test"]  # files that change what users get
+
+
+def run(cmd, cwd, timeout=LIMIT):
+    env = {**os.environ, "NO_COLOR": "1", "CI": "1", "FORCE_COLOR": "0"}
+    try:
+        p = subprocess.run(cmd, cwd=cwd, env=env, text=True, errors="replace", stdin=subprocess.DEVNULL,
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=timeout)
+        return p.returncode, re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", p.stdout)
+    except subprocess.TimeoutExpired:
+        return 124, f"no answer after {timeout} s"
+    except FileNotFoundError:
+        return 127, f"{cmd[0]} is not installed"
+
+
+def git(root, *a):
+    code, out = run(["git", *a], root)
+    return out.strip() if code == 0 else ""
+
+
+def s(n, word):
+    return f"{n} {word}" + ("" if n == 1 else "s")
+
+
+def some(items, n=4):
+    items = list(items)
+    return ", ".join(items[:n]) + (f" and {len(items) - n} more" if len(items) > n else "")
+
+
+def find_folder(arg):
+    if arg:
+        p = Path(arg).expanduser()
+        if not p.is_dir():
+            p = HOME / "code" / arg.rstrip("/").split("/")[-1]
+        if not p.is_dir():
+            sys.exit(f'start-check: no folder "{arg}", here or in ~/code.')
+    else:
+        p = Path.cwd()
+        saved = HOME / ".config/start-issues/repo"  # the repo picked in /issues
+        if not git(p, "rev-parse", "--show-toplevel") and saved.is_file():
+            p = HOME / "code" / saved.read_text().strip().split("/")[-1]
+    top = p.is_dir() and git(p, "rev-parse", "--show-toplevel")
+    if not top:
+        sys.exit("start-check: not a git project. Give a folder: start-check ~/code/my-project")
+    return Path(top)
+
+
+class Project:
+    def __init__(self, root):
+        self.root = root
+        try:
+            self.scripts = json.loads((root / "package.json").read_text()).get("scripts", {})
+        except (OSError, ValueError):
+            self.scripts = {}
+        m = root / "manifest.yml"
+        self.forge = m.is_file() and "ari:cloud:ecosystem::app/" in m.read_text(errors="replace")
+        self.fetched = run(["git", "fetch", "-q", "origin"], root, 30)[0] == 0
+        self.branches = set(git(root, "for-each-ref", "--format=%(refname:lstrip=3)", "refs/remotes/origin").split())
+        self.main = next((b for b in ("main", "master") if b in self.branches), None)
+        self.dev = next((b for b in ("develop", "dev", "next") if b in self.branches), None)
+        r = next((f for f in sorted(root.iterdir()) if f.name.lower() == "readme.md"), None)
+        self.readme = r.read_text(errors="replace") if r else ""
+
+
+# ---- each check returns (mark, name, text, extra) ----
+
+def tests(p):
+    if "test" in p.scripts and "no test specified" not in p.scripts["test"]:
+        cmd = ["npm", "test"]
+    elif (p.root / "pytest.ini").exists() or list(p.root.glob("tests/test_*.py")):
+        cmd = ["python3", "-m", "pytest", "-q"] if run(["python3", "-m", "pytest", "--version"], p.root)[0] == 0 \
+            else ["python3", "-m", "unittest", "discover", "-s", "tests"]
+    else:
+        return SKIP, "Tests", "none found", {}
+    start = time.time()
+    code, out = run(cmd, p.root)
+    took = f"{time.time() - start:.0f} s"
+    n = None
+    for rx in (r"^(?:#|ℹ) pass (\d+)", r"Tests:?\s.*?(\d+) passed", r"(\d+) passed", r"^Ran (\d+) tests?"):
+        if m := re.findall(rx, out, re.M):
+            n = int(m[-1])
+            break
+    if code == 0:
+        return OK, "Tests", (f"{n} pass" if n is not None else "pass") + f" ({took})", {"tests": n}
+    names = re.findall(r"^\s*(?:not ok \d+ - |✖ |FAILED |FAIL: )(.+?)(?: \([\d.]+ms\))?$", out, re.M)
+    names = [x for x in dict.fromkeys(names) if "failing tests" not in x]
+    return BAD, "Tests", f"failing: {some(names)}" if names else f"`{' '.join(cmd)}` failed: {last(out)}", {}
+
+
+def last(out):
+    lines = [x.strip() for x in out.splitlines() if x.strip()]
+    return lines[-1][:160] if lines else "no output"
+
+
+def lint(p):
+    if p.forge:
+        cmd, name = ["forge", "lint"], "Forge lint"
+    elif "lint" in p.scripts:
+        cmd, name = ["npm", "run", "lint"], "Lint"
+    else:
+        return SKIP, "Lint", "none set up", {}
+    code, out = run(cmd, p.root)
+    if code in (124, 127):
+        return LOOK, name, "couldn't run: " + out, {}
+    m = re.search(r"(\d+) issues?.*?\((\d+) errors?, (\d+) warnings?\)", out)
+    if code == 0:
+        return (LOOK, name, s(int(m[3]), "warning"), {}) if m and int(m[3]) else (OK, name, "clean", {})
+    return BAD, name, f"{m[2]} errors, {m[3]} warnings" if m else last(out), {}
+
+
+def audit(p, accept=False):
+    if not (p.root / "package-lock.json").exists():
+        return SKIP, "npm audit", "no package-lock.json", {}
+    _, out = run(["npm", "audit", "--json"], p.root)
+    try:
+        v = json.loads(out[out.index("{"):])["metadata"]["vulnerabilities"]
+    except (ValueError, KeyError):
+        return LOOK, "npm audit", "couldn't run: " + last(out), {}
+    parts = [f"{v[k]} {k}" for k in ("critical", "high", "moderate", "low") if v[k]]
+    text = f"{v['total']} known problems ({', '.join(parts)})" if v["total"] else "no known problems"
+    f = CACHE / "audit.json"
+    try:
+        seen = json.loads(f.read_text())
+    except (OSError, ValueError):
+        seen = {}
+    key = git(p.root, "remote", "get-url", "origin") or str(p.root)
+    old = seen.get(key)
+    if old is None or accept or v["total"] < old:
+        seen[key] = v["total"]
+        CACHE.mkdir(parents=True, exist_ok=True)
+        f.write_text(json.dumps(seen))
+    if not v["total"]:
+        return OK, "npm audit", text, {}
+    if old is None:
+        return LOOK, "npm audit", text + "; first check, so this is now the number to compare with", {}
+    if v["total"] > old and not accept:
+        return BAD, "npm audit", f"{text}, was {old}. Fine? Run: start-check --accept-audit", {}
+    return OK, "npm audit", text + (", unchanged" if v["total"] == old else f", was {old}"), {}
+
+
+def saved_work(p):
+    if not git(p.root, "remote"):
+        return LOOK, "Saved work", "no GitHub remote: this project exists only on this computer", {}
+    bad = []
+    dirty = git(p.root, "status", "--porcelain").splitlines()
+    if dirty:
+        bad.append(f"{s(len(dirty), 'changed file')} not committed ({some((x.strip().split(' ', 1)[1].strip() for x in dirty), 3)})")
+    for b in git(p.root, "for-each-ref", "--format=%(refname:short)", "refs/heads").splitlines():
+        # commits no branch on GitHub has, so a merged and deleted branch doesn't count
+        if n := int(git(p.root, "rev-list", "--count", f"refs/heads/{b}", "--not", "--remotes=origin") or 0):
+            bad.append(f"{s(n, 'commit')} on {b} not pushed")
+    behind = git(p.root, "rev-list", "--count", "HEAD..@{u}")
+    if behind and behind != "0":
+        bad.append(f"{s(int(behind), 'commit')} on GitHub not pulled")
+    if not p.fetched:
+        bad.append("couldn't reach GitHub, so this may be out of date")
+    return (LOOK, "Saved work", "; ".join(bad), {}) if bad else (OK, "Saved work", "all committed and pushed", {})
+
+
+def branches(p):
+    if not (p.main and p.dev):
+        return SKIP, "Branches", "no develop branch", {}
+    diff = lambda *paths: git(p.root, "diff", "--name-only", f"origin/{p.main}", f"origin/{p.dev}", "--", *paths).splitlines()
+    app, every = diff(*APP), diff(".")
+    if app:
+        return LOOK, "Branches", f"{s(len(app), 'app file')} differ between {p.dev} and {p.main} ({some(app, 3)})", {}
+    rest = f"; only {s(len(every), 'doc or test file')} differ" if every else ""
+    return OK, "Branches", f"{p.main} has the same app as {p.dev}{rest}", {}
+
+
+def production(p):
+    if not p.forge:
+        return SKIP, "Production", "not a Forge app", {}
+    code, out = run(["forge", "deploy", "list", "-e", "production", "--json"], p.root)
+    try:
+        rows = json.loads(out[out.index("["):out.rindex("]") + 1])
+    except ValueError:
+        return LOOK, "Production", "couldn't ask Forge: " + last(out), {}
+    if rows and rows[0]["status"].upper() == "IN_PROGRESS":
+        return LOOK, "Production", "a deploy is running right now; check again in a few minutes", {}
+    done = [r for r in rows if r["status"].lower() == "success"]
+    if not done:
+        return BAD, "Production", "no successful deploy in the last 30 days", {}
+    when = datetime.fromisoformat(done[0]["createdAt"].replace("Z", "+00:00"))
+    text = f"deployed {when.astimezone():%a %d %b %H:%M}"
+    if rows[0] is not done[0]:
+        return BAD, "Production", f"the newest deploy ended as {rows[0]['status']}; last good one {text}", {}
+    ref = f"origin/{p.main}"
+    changed = int(git(p.root, "log", "-1", "--first-parent", "--format=%ct", ref, "--", *APP) or 0)
+    if changed > when.timestamp():
+        n = len(git(p.root, "log", "--first-parent", f"--since={int(when.timestamp())}", "--format=%h", ref, "--", *APP).split())
+        return BAD, "Production", f"{text}, but {p.main} has {s(n, 'newer app change')}", {}
+    return OK, "Production", f"{text}, after {p.main}'s last app change", {}
+
+
+SECRETS = r"-----BEGIN [A-Z ]*PRIVATE KEY-----|\bgh[pousr]_[A-Za-z0-9]{36}|\bATATT3[A-Za-z0-9_=-]{30}|\bsk-ant-[A-Za-z0-9_-]{20}|\bAKIA[0-9A-Z]{16}\b|\bAIza[0-9A-Za-z_-]{35}"
+
+
+def secrets(p):
+    files = git(p.root, "ls-files").splitlines()
+    env = [f for f in files if re.search(r"(^|/)\.env(\.|$)", f) and not re.search(r"example|sample|template", f)]
+    code, out = run(["git", "grep", "-lIP", "-e", SECRETS], p.root)  # names only: never print a secret
+    if code > 1:
+        return LOOK, "Secrets", "couldn't search the files", {}
+    hits = env + (out.split("\n")[:-1] if code == 0 else [])
+    if hits:
+        return BAD, "Secrets", "a key or .env is committed in: " + some(hits), {}
+    if (p.root / ".env").exists() and run(["git", "check-ignore", "-q", ".env"], p.root)[0]:
+        return BAD, "Secrets", ".env is not in .gitignore", {}
+    return OK, "Secrets", "none in the committed files", {}
+
+
+def readme(p):
+    if not p.readme:
+        return BAD, "README", "there is no README.md", {}
+    text, where = p.readme, "README"
+    if p.main:
+        text, where = git(p.root, "show", f"origin/{p.main}:README.md") or p.readme, f"README on {p.main}"
+    hits = [x for x in (r"coming soon", r"\bTODO\b", r"\bFIXME\b", r"\bto-do\b", r"<{7} ") if re.search(x, text)]
+    words = [re.search(x, text)[0].strip() for x in hits]
+    rel = re.findall(r"\]\(([^)\s]+)\)|\b(?:src|href)=\"([^\"]+)\"", p.readme)
+    missing = []
+    for a, b in rel:
+        t = urllib.parse.unquote((a or b).split("#")[0].split("?")[0])
+        if t and not re.match(r"[a-z]+:|//", t) and not (p.root / t.lstrip("/")).exists():
+            missing.append(t)
+    bad = ([f"links to missing files: {some(dict.fromkeys(missing))}"] if missing else []) + \
+          ([f"{where} still says: {', '.join(words)}"] if words else [])
+    return (BAD if missing else LOOK if bad else OK), "README", "; ".join(bad) or "no leftovers, its files exist", {}
+
+
+def get(url):
+    """(status, body, why). Status 0: no such site. None: no clear answer."""
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (compatible; link-check)"})
+    for attempt in (1, 2):
+        try:
+            with urllib.request.urlopen(req, timeout=15) as r:
+                kind = r.headers.get_content_type()
+                return r.status, (r.read(3_000_000).decode("utf-8", "replace") if kind == "text/html" else ""), ""
+        except urllib.error.HTTPError as e:
+            if e.code < 500 or attempt == 2:
+                return e.code, "", str(e.code)
+        except Exception as e:
+            why = str(getattr(e, "reason", e))
+            if "Name or service not known" in why or "No address" in why:
+                return 0, "", "no such site"
+            if attempt == 2:
+                return None, "", why
+    return None, "", ""
+
+
+def clean(u):
+    return html.unescape(u).split("#")[0].rstrip(".,;:'`*")
+
+
+def links(p):
+    urls = {clean(u) for u in re.findall(r"https?://[^\s)>\"`\]]+", p.readme)}
+    home = re.sub(r"\.git$", "", re.sub(r"^git@github\.com:", "https://github.com/", git(p.root, "remote", "get-url", "origin")))
+    urls = {u for u in urls if not re.match(r"https?://(localhost|127\.|\[|example\.)", u) and "<" not in u and "{" not in u}
+    if not urls:
+        return SKIP, "Links", "none in the README", {}
+    sites = {u for u in urls if re.match(r"https://[\w-]+\.github\.io/", u)}
+    own = {u for u in urls if home and (u + "/").startswith((home + "/", home + ".git"))}
+    dead, unsure, counts, seen = [], [], set(), {}
+    with cf.ThreadPoolExecutor(12) as ex:
+        visitor = get(home)[0] if own else 200
+        todo = urls - (own if visitor != 200 else set())
+        while todo:  # the README's links, then everything on the project's own website
+            new = set()
+            for u, (code, body, why) in zip(list(todo), ex.map(get, list(todo))):
+                seen[u] = code
+                if code in (0, 404, 410):
+                    dead.append(f"{u[:90]} ({why})")
+                elif code is None or code >= 400:
+                    unsure.append(urllib.parse.urlsplit(u).hostname)
+                site = next((x for x in sites if u.startswith(x.rsplit("/", 1)[0] + "/")), None)
+                if site and body:
+                    body = re.sub(r"<!--.*?-->", "", body, flags=re.S)
+                    counts |= {int(n) for n in COUNT.findall(re.sub(r"<[^>]+>", "", body))}
+                    for a in re.findall(r"\b(?:href|src)=\"([^\"]+)\"", body):
+                        t = clean(urllib.parse.urljoin(u, html.unescape(a)))
+                        if t.startswith("http") and not (visitor != 200 and t.startswith(home)):
+                            new.add(t)
+            todo = {u for u in new if u not in seen} if len(seen) < 400 else set()
+    notes = []
+    if dead:
+        notes.append("dead: " + some(dead))
+    if own and visitor != 200:
+        notes.append(f"{s(len(own), 'README link')} go to this private repo, so visitors get a 404")
+    if unsure:
+        notes.append(f"{s(len(unsure), 'link')} refused the check, open by hand ({some(sorted(set(unsure)))})")
+    where = "the README and website" if sites else "the README"
+    good = sum(1 for c in seen.values() if c and c < 400)
+    notes.insert(0 if not dead else 1, f"{good} work, from {where}")
+    return BAD if dead else LOOK if len(notes) > 1 else OK, "Links", "; ".join(notes), {"site_counts": counts}
+
+
+COUNT = re.compile(r"(\d{2,5})\*{0,2}\s+(?:automated\s+|passing\s+|unit\s+)?tests\b")
+
+
+def test_count(p, extra):
+    """The number of tests the README and website say, against the number that passed."""
+    n = extra.get("tests")
+    if n is None:
+        return None
+    said = {"README": set(map(int, COUNT.findall(p.readme)))}
+    if p.main:
+        said[f"README on {p.main}"] = set(map(int, COUNT.findall(git(p.root, "show", f"origin/{p.main}:README.md"))))
+    said["website"] = extra.get("site_counts", set())
+    said = {k: v for k, v in said.items() if v}
+    wrong = [f"{k} says {', '.join(map(str, sorted(v - {n})))}" for k, v in said.items() if v - {n}]
+    if not said:
+        return None
+    return (BAD, "Test count", f"{'; '.join(wrong)}, but {n} pass", {}) if wrong else \
+        (OK, "Test count", f"{n} in {' and '.join(said)}", {})
+
+
+def main():
+    args = sys.argv[1:]
+    if "-h" in args or "--help" in args:
+        return print(__doc__)
+    accept = "--accept-audit" in args
+    # the skill passes everything it was given as one argument
+    words = " ".join(a for a in args if a != "--accept-audit")
+    if "--accept-audit" in words:
+        accept, words = True, words.replace("--accept-audit", "")
+    p = Project(find_folder(words.strip()))
+    start = time.time()
+    checks = [tests, lint, lambda p: audit(p, accept), saved_work, branches, production, secrets, readme, links]
+    names = ["Tests", "Lint", "npm audit", "Saved work", "Branches", "Production", "Secrets", "README", "Links"]
+    rows, extra = [], {}
+    with cf.ThreadPoolExecutor(len(checks)) as ex:
+        for name, f in zip(names, [ex.submit(c, p) for c in checks]):
+            try:
+                r = f.result()
+            except Exception as e:  # one broken check must not hide the others, or look like a pass
+                r = (LOOK, name, f"the check itself broke: {type(e).__name__}: {e}", {})
+            rows.append(r)
+            extra.update(r[3])
+    if r := test_count(p, extra):
+        rows.insert(1, r)
+    print(f"{p.root.name} · {git(p.root, 'branch', '--show-current') or 'no branch'} {git(p.root, 'rev-parse', '--short', 'HEAD')}"
+          f" · {datetime.now():%a %d %b %H:%M} · {time.time() - start:.0f} s\n")
+    for mark in (BAD, LOOK, OK):
+        for m, name, text, _ in rows:
+            if m == mark:
+                print(f"{m} {name:<11} {text}")
+    if off := [r[1].lower() for r in rows if r[0] == SKIP]:
+        print(f"{SKIP} Not checked: {', '.join(off)}")
+    bad, look = (sum(r[0] == m for r in rows) for m in (BAD, LOOK))
+    print(f"\n{s(bad, 'problem')} to fix, {look} to look at." if bad or look else "\nAll good.")
+    sys.exit(1 if bad else 0)
+
+
+if __name__ == "__main__":
+    main()
