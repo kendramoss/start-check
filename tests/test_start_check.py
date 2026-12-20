@@ -49,11 +49,11 @@ class Check(unittest.TestCase):
     def test_passing_tests_and_wrong_count(self):
         self.write("package.json", '{"scripts":{"test":"node --test"}}')
         self.write("a.test.js", "require('node:test')('works', () => {})")
-        self.write("README.md", "**12 automated tests**\n")
+        self.write("README.md", "**12 automated tests**, 13 `node:test` cases\n")
         self.push()
         code, out = self.check()
         self.assertRegex(out, r"✓ Tests +1 pass")
-        self.assertRegex(out, r"✗ Test count +README says 12.*but 1 pass")
+        self.assertRegex(out, r"✗ Test count +README says 12, 13.*but 1 pass")
         self.assertEqual(code, 1)
 
     def test_failing_test_is_named(self):

@@ -288,7 +288,7 @@ def links(p):
                 site = next((x for x in sites if u.startswith(x.rsplit("/", 1)[0] + "/")), None)
                 if site and body:
                     body = re.sub(r"<!--.*?-->", "", body, flags=re.S)
-                    counts |= {int(n) for n in COUNT.findall(re.sub(r"<[^>]+>", "", body))}
+                    counts |= {int(n) for n in COUNT.findall(re.sub(r"<[^>]+>", " ", body))}
                     for a in re.findall(r"\b(?:href|src)=\"([^\"]+)\"", body):
                         t = clean(urllib.parse.urljoin(u, html.unescape(a)))
                         if t.startswith("http") and not (visitor != 200 and t.startswith(home)):
@@ -307,7 +307,7 @@ def links(p):
     return BAD if dead else LOOK if len(notes) > 1 else OK, "Links", "; ".join(notes), {"site_counts": counts}
 
 
-COUNT = re.compile(r"(\d{2,5})\*{0,2}\s+(?:automated\s+|passing\s+|unit\s+)?tests\b")
+COUNT = re.compile(r"(\d{2,5})\*{0,2}\s+(?:[Aa]utomated\s+|passing\s+|unit\s+)?(?:[Tt]ests\b|(?:`[\w:]+`\s+|test\s+)cases\b)")
 
 
 def test_count(p, extra):
